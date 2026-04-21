@@ -32,3 +32,19 @@ model Session {
   refreshToken        String?
   refreshTokenExpires DateTime?
 }
+
+model StoreResearch {
+  id                  String   @id @default(auto()) @map("_id") @db.ObjectId
+  shop                String   @unique
+  grossSales          Float
+  totalSessions       Int
+  successOrdersCount  Int
+  cancelledOrdersCount Int
+  returningRate       Float
+  healthScore         String   @default("N/A")
+  lastSync            DateTime @default(now())
+  periodInDays        Int      @default(90)
+  metadata            Json?
+}
+
+

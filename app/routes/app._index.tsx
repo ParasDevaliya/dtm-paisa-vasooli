@@ -4,339 +4,376 @@ import type {
   HeadersFunction,
   LoaderFunctionArgs,
 } from "react-router";
-import { useFetcher } from "react-router";
+import { useLoaderData, useFetcher } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
+import {
+  getStoreResearch,
+  performStoreResearch,
+  createExternalAdminClient,
+} from "../models/research.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
+  const { session } = await authenticate.admin(request);
+  const research = await getStoreResearch(session.shop);
+
+  return { research };
+};
+
+export const action = async ({ request }: ActionFunctionArgs) => {
+  const { admin, session } = await authenticate.admin(request);
+  const formData = await request.formData();
+  const intent = formData.get("intent");
+
+  if (intent === "check-health") {
+    const days = parseInt(formData.get("days") as string) || 90;
+    const research = await performStoreResearch(admin, session.shop, days);
+    return { research };
+  }
+
+  if (intent === "check-external-health") {
+    const shop = formData.get("shop") as string;
+    const accessToken = formData.get("accessToken") as string;
+    const days = parseInt(formData.get("days") as string) || 60;
+
+    if (!shop || !accessToken) {
+      return { error: "Shop URL and Access Token are required" };
+    }
+
+    try {
+      const externalClient = createExternalAdminClient(shop, accessToken);
+      const externalResearch = await performStoreResearch(
+        externalClient,
+        shop,
+        days,
+        true, // isExternal = true (temp mode)
+      );
+      return { externalResearch };
+    } catch (error: any) {
+      return { error: error.message };
+    }
+  }
 
   return null;
 };
 
-export const action = async ({ request }: ActionFunctionArgs) => {
-  const { admin } = await authenticate.admin(request);
-  const color = ["Red", "Orange", "Yellow", "Green"][
-    Math.floor(Math.random() * 4)
-  ];
-  const response = await admin.graphql(
-    `#graphql
-      mutation populateProduct($product: ProductCreateInput!) {
-        productCreate(product: $product) {
-          product {
-            id
-            title
-            handle
-            status
-            variants(first: 10) {
-              edges {
-                node {
-                  id
-                  price
-                  barcode
-                  createdAt
-                }
-              }
-            }
-            demoInfo: metafield(namespace: "$app", key: "demo_info") {
-              jsonValue
-            }
-          }
-        }
-      }`,
-    {
-      variables: {
-        product: {
-          title: `${color} Snowboard`,
-          metafields: [
-            {
-              namespace: "$app",
-              key: "demo_info",
-              value: "Created by React Router Template",
-            },
-          ],
-        },
-      },
-    },
-  );
-  const responseJson = await response.json();
-
-  const product = responseJson.data!.productCreate!.product!;
-  const variantId = product.variants.edges[0]!.node!.id!;
-
-  const variantResponse = await admin.graphql(
-    `#graphql
-    mutation shopifyReactRouterTemplateUpdateVariant($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-      productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-        productVariants {
-          id
-          price
-          barcode
-          createdAt
-        }
-      }
-    }`,
-    {
-      variables: {
-        productId: product.id,
-        variants: [{ id: variantId, price: "100.00" }],
-      },
-    },
-  );
-
-  const variantResponseJson = await variantResponse.json();
-
-  const metaobjectResponse = await admin.graphql(
-    `#graphql
-    mutation shopifyReactRouterTemplateUpsertMetaobject($handle: MetaobjectHandleInput!, $metaobject: MetaobjectUpsertInput!) {
-      metaobjectUpsert(handle: $handle, metaobject: $metaobject) {
-        metaobject {
-          id
-          handle
-          title: field(key: "title") {
-            jsonValue
-          }
-          description: field(key: "description") {
-            jsonValue
-          }
-        }
-        userErrors {
-          field
-          message
-        }
-      }
-    }`,
-    {
-      variables: {
-        handle: {
-          type: "$app:example",
-          handle: "demo-entry",
-        },
-        metaobject: {
-          fields: [
-            { key: "title", value: "Demo Entry" },
-            {
-              key: "description",
-              value:
-                "This metaobject was created by the Shopify app template to demonstrate the metaobject API.",
-            },
-          ],
-        },
-      },
-    },
-  );
-
-  const metaobjectResponseJson = await metaobjectResponse.json();
-
-  return {
-    product: responseJson!.data!.productCreate!.product,
-    variant:
-      variantResponseJson!.data!.productVariantsBulkUpdate!.productVariants,
-    metaobject:
-      metaobjectResponseJson!.data!.metaobjectUpsert!.metaobject,
-  };
-};
+interface ResearchData {
+  grossSales: number;
+  totalSessions: number;
+  successOrdersCount: number;
+  cancelledOrdersCount: number;
+  healthScore: string;
+  lastSync: string | Date;
+  shop?: string;
+  metadata?: any;
+}
 
 export default function Index() {
-  const fetcher = useFetcher<typeof action>();
+  const { research } = useLoaderData<typeof loader>();
+  const fetcher = useFetcher<any>();
+  const externalFetcher = useFetcher<any>();
 
-  const shopify = useAppBridge();
   const isLoading =
     ["loading", "submitting"].includes(fetcher.state) &&
-    fetcher.formMethod === "POST";
+    fetcher.formData?.get("intent") === "check-health";
 
-  useEffect(() => {
-    if (fetcher.data?.product?.id) {
-      shopify.toast.show("Product created");
-    }
-  }, [fetcher.data?.product?.id, shopify]);
+  const isExternalLoading =
+    ["loading", "submitting"].includes(externalFetcher.state) &&
+    externalFetcher.formData?.get("intent") === "check-external-health";
 
-  const generateProduct = () => fetcher.submit({}, { method: "POST" });
+  const checkHealth = (days = 90) => {
+    fetcher.submit(
+      { intent: "check-health", days: days.toString() },
+      { method: "POST" },
+    );
+  };
+
+  const currentResearch = (fetcher.data?.research ||
+    research) as ResearchData | null;
+  const externalResearch = externalFetcher.data
+    ?.externalResearch as ResearchData | null;
 
   return (
-    <s-page heading="Shopify app template">
-      <s-button slot="primary-action" onClick={generateProduct}>
-        Generate a product
-      </s-button>
+    <s-page id="main-analytics-page" heading="Store Performance & Intelligence">
+      {/* SEO & Meta Tags */}
+      <head>
+        <title>Paisa Vasooli | Store Health & Intelligence</title>
+        <meta
+          name="description"
+          content="Audit your store performance, analyze order integrity, and perform external shop checks."
+        />
+      </head>
 
-      <s-section heading="Congrats on creating a new Shopify app 🎉">
-        <s-paragraph>
-          This embedded app template uses{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/tools/app-bridge"
-            target="_blank"
+      <div style={{ maxWidth: "1000px", margin: "0 auto" }}>
+        <s-stack direction="block" gap="extra-loose">
+          {/* Local Store Health Card */}
+          <s-box
+            id="local-audit-card"
+            padding="large"
+            background="surface"
+            borderRadius="base"
+            borderWidth="base"
           >
-            App Bridge
-          </s-link>{" "}
-          interface examples like an{" "}
-          <s-link href="/app/additional">additional page in the app nav</s-link>
-          , as well as an{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            Admin GraphQL
-          </s-link>{" "}
-          mutation demo, to provide a starting point for app development.
-        </s-paragraph>
-      </s-section>
-      <s-section heading="Get started with products">
-        <s-paragraph>
-          Generate a product with GraphQL and get the JSON output for that
-          product. Learn more about the{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql/latest/mutations/productCreate"
-            target="_blank"
-          >
-            productCreate
-          </s-link>{" "}
-          mutation in our API references. Includes a product{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/build/custom-data/metafields"
-            target="_blank"
-          >
-            metafield
-          </s-link>{" "}
-          and{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/build/custom-data/metaobjects"
-            target="_blank"
-          >
-            metaobject
-          </s-link>
-          .
-        </s-paragraph>
-        <s-stack direction="inline" gap="base">
-          <s-button
-            onClick={generateProduct}
-            {...(isLoading ? { loading: true } : {})}
-          >
-            Generate a product
-          </s-button>
-          {fetcher.data?.product && (
-            <s-button
-              onClick={() => {
-                shopify.intents.invoke?.("edit:shopify/Product", {
-                  value: fetcher.data?.product?.id,
-                });
-              }}
-              target="_blank"
-              variant="tertiary"
-            >
-              Edit product
-            </s-button>
-          )}
-        </s-stack>
-        {fetcher.data?.product && (
-          <s-section heading="productCreate mutation">
-            <s-stack direction="block" gap="base">
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.product, null, 2)}</code>
-                </pre>
-              </s-box>
-
-              <s-heading>productVariantsBulkUpdate mutation</s-heading>
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.variant, null, 2)}</code>
-                </pre>
-              </s-box>
-
-              <s-heading>metaobjectUpsert mutation</s-heading>
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>
-                    {JSON.stringify(fetcher.data.metaobject, null, 2)}
-                  </code>
-                </pre>
-              </s-box>
+            <s-stack direction="block" gap="loose">
+              {!currentResearch ? (
+                <s-stack direction="block" gap="base" align="center">
+                  <s-heading variant="headingLg">
+                    <h1>Welcome to Paisa Vasooli Analytics! 🚀</h1>
+                  </s-heading>
+                  <s-paragraph tone="subdued">
+                    Start by auditing your own store's performance. We'll
+                    analyze the last 60 days of activity.
+                  </s-paragraph>
+                  <s-button
+                    id="btn-analyze-my-store"
+                    variant="primary"
+                    size="large"
+                    onClick={() => checkHealth(60)}
+                    {...(isLoading ? { loading: true } : {})}
+                  >
+                    Analyze My Store Now
+                  </s-button>
+                </s-stack>
+              ) : (
+                <s-stack direction="block" gap="loose">
+                  <s-heading id="health-summary-title" variant="headingMd">
+                    My Store Health Summary
+                  </s-heading>
+                  <ResearchResults research={currentResearch} />
+                  <s-divider />
+                  <s-stack direction="inline" gap="base" align="center">
+                    <s-button
+                      id="btn-refresh-sync"
+                      onClick={() => checkHealth(60)}
+                      {...(isLoading ? { loading: true } : {})}
+                    >
+                      Refresh Sync
+                    </s-button>
+                    <s-text tone="subdued" fontSize="sm">
+                      Last updated:{" "}
+                      {new Date(currentResearch.lastSync).toLocaleString()}
+                    </s-text>
+                  </s-stack>
+                </s-stack>
+              )}
             </s-stack>
-          </s-section>
-        )}
-      </s-section>
+          </s-box>
 
-      <s-section slot="aside" heading="App template specs">
-        <s-paragraph>
-          <s-text>Framework: </s-text>
-          <s-link href="https://reactrouter.com/" target="_blank">
-            React Router
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Interface: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/app-home/using-polaris-components"
-            target="_blank"
+          {/* External Audit Section */}
+          <s-box
+            id="external-audit-card"
+            padding="large"
+            background="surface"
+            borderRadius="base"
+            borderWidth="base"
           >
-            Polaris web components
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>API: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            GraphQL
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Custom data: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/apps/build/custom-data"
-            target="_blank"
-          >
-            Metafields &amp; metaobjects
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Database: </s-text>
-          <s-link href="https://www.prisma.io/" target="_blank">
-            Prisma
-          </s-link>
-        </s-paragraph>
-      </s-section>
+            <s-stack direction="block" gap="loose">
+              <s-heading variant="headingMd">
+                External Store Audit (On-Demand)
+              </s-heading>
+              <s-paragraph tone="subdued">
+                Audit another Shopify store by providing its domain and API
+                token. Results are displayed temporarily and not saved.
+              </s-paragraph>
 
-      <s-section slot="aside" heading="Next steps">
-        <s-unordered-list>
-          <s-list-item>
-            Build an{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/getting-started/build-app-example"
-              target="_blank"
-            >
-              example app
-            </s-link>
-          </s-list-item>
-          <s-list-item>
-            Explore Shopify&apos;s API with{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/tools/graphiql-admin-api"
-              target="_blank"
-            >
-              GraphiQL
-            </s-link>
-          </s-list-item>
-        </s-unordered-list>
-      </s-section>
+              <externalFetcher.Form method="POST" id="form-external-audit">
+                <input
+                  type="hidden"
+                  name="intent"
+                  value="check-external-health"
+                />
+                <s-stack direction="block" gap="base">
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 1fr",
+                      gap: "50px",
+                      padding: "10px",
+                    }}
+                  >
+                    <s-stack direction="block" gap="extra-tight">
+                      <s-text fontWeight="bold" fontSize="sm">
+                        Store Domain
+                      </s-text>
+                      <input
+                        id="input-external-shop"
+                        name="shop"
+                        style={{
+                          width: "100%",
+                          padding: "12px",
+                          borderRadius: "8px",
+                          border: "1px solid var(--s-color-border-subdued)",
+                          backgroundColor: "var(--s-color-background-surface)",
+                          fontSize: "14px",
+                        }}
+                        placeholder="example.myshopify.com"
+                        required
+                      />
+                    </s-stack>
+                    <s-stack direction="block" gap="extra-tight">
+                      <s-text fontWeight="bold" fontSize="sm">
+                        Admin Access Token
+                      </s-text>
+                      <input
+                        id="input-external-token"
+                        name="accessToken"
+                        type="password"
+                        style={{
+                          width: "100%",
+                          padding: "12px",
+                          borderRadius: "8px",
+                          border: "1px solid var(--s-color-border-subdued)",
+                          backgroundColor: "var(--s-color-background-surface)",
+                          fontSize: "14px",
+                        }}
+                        placeholder="shpat_..."
+                        required
+                      />
+                    </s-stack>
+                  </div>
+                  <s-button
+                    id="btn-start-external-audit"
+                    variant="primary"
+                    type="submit"
+                    {...(isExternalLoading ? { loading: true } : {})}
+                  >
+                    Start External Audit
+                  </s-button>
+                </s-stack>
+              </externalFetcher.Form>
+
+              {externalFetcher.data?.error && (
+                <s-box padding="base" background="critical" borderRadius="base">
+                  <s-text tone="critical">{externalFetcher.data.error}</s-text>
+                </s-box>
+              )}
+
+              {externalResearch && (
+                <s-box
+                  padding="large"
+                  background="subdued"
+                  borderRadius="base"
+                  style={{ marginTop: "20px" }}
+                >
+                  <s-stack direction="block" gap="loose">
+                    <s-heading variant="headingSm">
+                      Results for: {externalResearch.shop}
+                    </s-heading>
+                    <ResearchResults research={externalResearch} />
+                  </s-stack>
+                </s-box>
+              )}
+            </s-stack>
+          </s-box>
+        </s-stack>
+      </div>
     </s-page>
+  );
+}
+
+function ResearchResults({ research }: { research: ResearchData }) {
+  const formatCurrency = (value: number) => {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: "USD",
+    }).format(value);
+  };
+
+  return (
+    <s-stack direction="block" gap="loose">
+      <s-stack direction="inline" gap="base" align="center">
+        <s-text color="subdued" fontSize="sm">
+          Performance Index:
+        </s-text>
+        <s-box
+          background={
+            research.healthScore === "Excellent" ? "success" : "subdued"
+          }
+          padding="extra-tight"
+          borderRadius="base"
+        >
+          <s-text
+            fontWeight="bold"
+            tone={research.healthScore === "Excellent" ? "success" : "default"}
+          >
+            {research.healthScore}
+          </s-text>
+        </s-box>
+      </s-stack>
+
+      {/* Row 1: Sales & Traffic */}
+      <div
+        style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px" }}
+      >
+        <s-box
+          padding="large"
+          background="subdued"
+          borderRadius="base"
+          borderWidth="base"
+        >
+          <s-stack direction="block" gap="extra-tight">
+            <s-text tone="subdued" fontSize="sm">
+              Gross Sales (60 Days)
+            </s-text>
+            <s-heading variant="headingLg">
+              {formatCurrency(research.grossSales)}
+            </s-heading>
+          </s-stack>
+        </s-box>
+        <s-box
+          padding="large"
+          background="subdued"
+          borderRadius="base"
+          borderWidth="base"
+        >
+          <s-stack direction="block" gap="extra-tight">
+            <s-text tone="subdued" fontSize="sm">
+              Store Traffic
+            </s-text>
+            <s-heading variant="headingLg">
+              {research.totalSessions.toLocaleString()}
+            </s-heading>
+          </s-stack>
+        </s-box>
+      </div>
+
+      {/* Row 2: Success & Failure */}
+      <div
+        style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px" }}
+      >
+        <s-box
+          padding="large"
+          background="surface"
+          borderWidth="base"
+          borderRadius="base"
+        >
+          <s-stack direction="block" gap="extra-tight">
+            <s-text fontWeight="bold" tone="success" fontSize="sm">
+              Orders Completed
+            </s-text>
+            <s-heading variant="headingLg">
+              {research.successOrdersCount}
+            </s-heading>
+          </s-stack>
+        </s-box>
+        <s-box
+          padding="large"
+          background="surface"
+          borderWidth="base"
+          borderRadius="base"
+        >
+          <s-stack direction="block" gap="extra-tight">
+            <s-text fontWeight="bold" tone="critical" fontSize="sm">
+              Orders Failed / Voided
+            </s-text>
+            <s-heading variant="headingLg">
+              {research.cancelledOrdersCount}
+            </s-heading>
+          </s-stack>
+        </s-box>
+      </div>
+    </s-stack>
   );
 }
 
